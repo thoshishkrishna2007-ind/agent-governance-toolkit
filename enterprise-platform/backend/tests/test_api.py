@@ -19,6 +19,8 @@ from enterprise_governance.policy_validation import validate_acs_manifest
 ROOT = Path(__file__).resolve().parents[3]
 ADMIN_TOKEN = "test-admin-token"
 VIEWER_TOKEN = "test-viewer-token"
+LIMITED_TOKEN = "test-limited-token"
+UNMAPPED_ADMIN_TOKEN = "test-unmapped-admin-token"
 
 
 @pytest.fixture
@@ -27,8 +29,18 @@ def client():
         database_url="sqlite:///:memory:",
         environment="test",
         api_tokens={
-            ADMIN_TOKEN: TokenIdentity("admin-1", "admin"),
-            VIEWER_TOKEN: TokenIdentity("viewer-1", "viewer"),
+            ADMIN_TOKEN: TokenIdentity(
+                "admin-1", "admin", frozenset({"finance-agent"})
+            ),
+            VIEWER_TOKEN: TokenIdentity(
+                "viewer-1",
+                "viewer",
+                frozenset({"hr-agent", "finance-agent", "support-agent"}),
+            ),
+            LIMITED_TOKEN: TokenIdentity(
+                "limited-1", "viewer", frozenset({"finance-agent"})
+            ),
+            UNMAPPED_ADMIN_TOKEN: TokenIdentity("unmapped-admin", "admin"),
         },
         cors_origins=("https://frontend.example.test",),
         acs_manifest_path=ROOT / "policies/manifest.yaml",
@@ -236,6 +248,15 @@ def test_requester_cannot_approve_own_request(client):
 
 def test_authentication_and_admin_authorization_are_enforced(client):
     assert client.get("/api/v1/agents").status_code == 401
+    invalid_token = client.post(
+        "/api/v1/governance/evaluate",
+        headers=_headers("invalid-token"),
+        json={
+            "agent_id": "finance-agent",
+            "action": {"type": "finance.view_balance"},
+        },
+    )
+    assert invalid_token.status_code == 401
     viewer_create = client.post(
         "/api/v1/agents",
         headers=_headers(VIEWER_TOKEN),
@@ -243,6 +264,89 @@ def test_authentication_and_admin_authorization_are_enforced(client):
     )
     assert viewer_create.status_code == 403
     assert client.get("/api/v1/audit", headers=_headers(VIEWER_TOKEN)).status_code == 403
+
+
+def test_agent_authorization_is_explicit_and_separate_from_admin_role(client):
+    admin_dashboard = client.get(
+        "/api/v1/audit", headers=_headers(UNMAPPED_ADMIN_TOKEN)
+    )
+    assert admin_dashboard.status_code == 200
+
+    admin_agent_attempt = client.post(
+        "/api/v1/governance/evaluate",
+        headers=_headers(ADMIN_TOKEN),
+        json={
+            "agent_id": "hr-agent",
+            "action": {"type": "hr.read_employee"},
+        },
+    )
+    assert admin_agent_attempt.status_code == 403
+    assert admin_agent_attempt.json()["error"]["code"] == "agent_access_denied"
+
+    limited_agent_attempt = client.post(
+        "/api/v1/governance/evaluate",
+        headers=_headers(LIMITED_TOKEN),
+        json={
+            "agent_id": "hr-agent",
+            "action": {"type": "hr.read_employee"},
+        },
+    )
+    assert limited_agent_attempt.status_code == 403
+    assert limited_agent_attempt.json()["error"]["code"] == "agent_access_denied"
+
+    unknown_agent = client.post(
+        "/api/v1/governance/evaluate",
+        headers=_headers(VIEWER_TOKEN),
+        json={
+            "agent_id": "missing-agent",
+            "action": {"type": "read_public_data"},
+        },
+    )
+    assert unknown_agent.status_code == 404
+
+
+def test_governance_rejects_caller_supplied_security_context(client):
+    response = client.post(
+        "/api/v1/governance/evaluate",
+        headers=_headers(VIEWER_TOKEN),
+        json={
+            "agent_id": "finance-agent",
+            "action": {"type": "finance.view_balance"},
+            "context": {
+                "case_id": "CASE-17",
+                "principal": {"sub": "admin-1", "role": "admin"},
+                "department": "hr",
+            },
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "request_validation_failed"
+
+
+def test_service_context_cannot_override_trusted_service_identity(client):
+    response = client.post(
+        "/api/v1/services/hr/evaluate",
+        headers=_headers(VIEWER_TOKEN),
+        json={
+            "agent_id": "hr-agent",
+            "operation": "read_employee",
+            "context": {"service": "finance"},
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_invalid_governance_context_shape_is_rejected(client):
+    response = client.post(
+        "/api/v1/governance/evaluate",
+        headers=_headers(VIEWER_TOKEN),
+        json={
+            "agent_id": "finance-agent",
+            "action": {"type": "finance.view_balance"},
+            "context": ["not", "an", "object"],
+        },
+    )
+    assert response.status_code == 422
 
 
 def test_domain_service_checks_agent_department_and_governs_action(client):
@@ -456,6 +560,49 @@ def test_cors_configuration_rejects_wildcard(monkeypatch):
 
     monkeypatch.setenv("AGT_CORS_ORIGINS", "*")
     with pytest.raises(ValueError, match="wildcard"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    "agent_ids",
+    ["finance-agent", [""], ["contains spaces"], ["finance-agent", "finance-agent"]],
+)
+def test_token_agent_mapping_rejects_invalid_values(monkeypatch, agent_ids):
+    import json
+
+    monkeypatch.setenv(
+        "AGT_API_TOKENS",
+        json.dumps(
+            {
+                "test-token": {
+                    "sub": "test-subject",
+                    "role": "viewer",
+                    "agent_ids": agent_ids,
+                }
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="agent_ids"):
+        Settings.from_env()
+
+
+def test_token_agent_mapping_rejects_unknown_identity_fields(monkeypatch):
+    import json
+
+    monkeypatch.setenv(
+        "AGT_API_TOKENS",
+        json.dumps(
+            {
+                "test-token": {
+                    "sub": "test-subject",
+                    "role": "viewer",
+                    "agent_ids": ["finance-agent"],
+                    "admin": True,
+                }
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="agent_ids"):
         Settings.from_env()
 
 

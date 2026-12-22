@@ -9,15 +9,17 @@ an aspirational API design. Generated request/response metadata is available at
 - API base: deployment origin plus `/api/v1`
 - Authentication: `Authorization: Bearer <token>` for every protected endpoint
 - Health: no authentication
-- Static token map: `AGT_API_TOKENS` JSON mapping each token to `{"sub":"subject","role":"admin|viewer"}`
+- Static token map: `AGT_API_TOKENS` JSON mapping each token to `{"sub":"subject","role":"admin|viewer","agent_ids":["agent-id"]}`
 - Roles:
   - `viewer`: read agents/policies, evaluate governance
   - `admin`: all viewer actions, create agents/policies, validate policies, read activity/audit/analytics, decide approvals
+- Workload access: both roles require an explicit `agent_ids` allowlist to evaluate an agent; a missing list grants no agent access. Admin dashboard privileges do not grant agent impersonation.
 - Browser CORS: exact origins only in `AGT_CORS_ORIGINS`; wildcard origins are rejected
 - Allowed methods: `GET`, `POST`
 - Allowed request headers: `Authorization`, `Content-Type`, `X-Request-ID`
 - Exposed response header: `X-Request-ID`
 - Treat the configured token map as a development/static integration mechanism, not a production identity provider. Tokens must be issued, rotated, and revoked by the deployment identity system in production.
+- The backend does not validate OIDC/JWT credentials. External identity tokens require a trusted gateway or a separately implemented identity integration.
 
 Send `X-Request-ID` with a value matching `[A-Za-z0-9._:-]{1,128}` for
 end-to-end correlation. The server validates that format, supplies or generates
@@ -209,6 +211,28 @@ Service names are `hr`, `finance`, and `customer-support`.
 `approval_required` creates an approval record but does not execute or replay
 the action. The caller must treat the outcome as non-executable.
 
+The request `context` is bounded JSON business data, not an identity source.
+Reserved top-level keys (`action`, `actor`, `agent_id`, `auth`, `department`,
+`identity`, `principal`, `principal_id`, `principal_role`, `role`, `service`,
+`stage`, `subject`, `agent`, `user`, `tenant`, `tenant_id`, `organization`,
+`organization_id`, `permissions`, `groups`, and `capabilities`) are rejected
+with HTTP 422. Trusted identity, agent, department, role, stage, and service
+facts are constructed server-side.
+Caller-provided business fields remain untrusted and must not be used by policies
+as proof of authorization.
+
+### Execution enforcement
+
+The API evaluation endpoints do not protect external actions automatically.
+The reusable `GovernedActionExecutor` is not wired to an application host or
+exposed as an API endpoint. There is no frontend execution endpoint or
+idempotency API to call. External agents remain unprotected by this backend
+until their actual side-effect boundary integrates the host interface described
+in [`EXECUTION_LIFECYCLE.md`](EXECUTION_LIFECYCLE.md). That interface uses
+database-backed idempotency and returns execution state for replays; it does not
+persist raw callback results and does not claim exactly-once side effects.
+Approval still does not execute or replay the action.
+
 If AGT evaluation fails, the API persists a deny decision and returns HTTP 503:
 
 ```json
@@ -367,7 +391,7 @@ These capabilities are not implemented and must not be represented as available:
 1. Agent update, enable/disable, delete
 2. Policy update, enable/disable, delete
 3. Approval detail/get-by-ID
-4. Approval cancellation or execution/replay
+4. Approval cancellation or an action execution/replay API
 5. Actor identity, login, token issuance, refresh, and logout
 6. Agent/policy search and filtering
 7. Pagination totals and cursor pagination

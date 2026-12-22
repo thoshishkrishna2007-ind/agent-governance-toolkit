@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .trusted_context import validate_business_context
 
 _ACTION_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 ResponseData = TypeVar("ResponseData")
@@ -22,9 +25,16 @@ class APIModel(BaseModel):
 def _validate_json_tree(value: Any, *, depth: int = 0) -> None:
     if depth > 12:
         raise ValueError("JSON payload nesting must not exceed 12 levels")
-    if isinstance(value, str) and len(value) > 4096:
-        raise ValueError("JSON string values must not exceed 4096 characters")
-    if isinstance(value, dict):
+    if value is None or isinstance(value, (bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("JSON numbers must be finite")
+        return
+    if isinstance(value, str):
+        if len(value) > 4096:
+            raise ValueError("JSON string values must not exceed 4096 characters")
+    elif isinstance(value, dict):
         if len(value) > 256:
             raise ValueError("JSON objects must not contain more than 256 properties")
         for key, child in value.items():
@@ -36,6 +46,14 @@ def _validate_json_tree(value: Any, *, depth: int = 0) -> None:
             raise ValueError("JSON arrays must not contain more than 256 entries")
         for child in value:
             _validate_json_tree(child, depth=depth + 1)
+    else:
+        raise ValueError("JSON payload values must use JSON-compatible types")
+
+
+def _validate_business_context(value: dict[str, Any]) -> dict[str, Any]:
+    _validate_json_tree(value)
+    validate_business_context(value)
+    return value
 
 
 class AgentCreate(APIModel):
@@ -106,9 +124,13 @@ class GovernanceEvaluate(APIModel):
     context: dict[str, Any] = Field(default_factory=dict)
     stage: Literal["pre_input", "pre_tool", "post_tool", "pre_output"] = "pre_tool"
 
+    @field_validator("context")
+    @classmethod
+    def validate_context(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_business_context(value)
+
     @model_validator(mode="after")
     def validate_payload_size(self) -> GovernanceEvaluate:
-        _validate_json_tree(self.context)
         if len(self.model_dump_json().encode("utf-8")) > 64_000:
             raise ValueError("Governance evaluation payloads must not exceed 64 KiB")
         return self
@@ -120,10 +142,14 @@ class ServiceEvaluate(APIModel):
     attributes: dict[str, Any] = Field(default_factory=dict)
     context: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("context")
+    @classmethod
+    def validate_context(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_business_context(value)
+
     @model_validator(mode="after")
     def validate_payload_size(self) -> ServiceEvaluate:
         _validate_json_tree(self.attributes)
-        _validate_json_tree(self.context)
         if len(self.model_dump_json().encode("utf-8")) > 64_000:
             raise ValueError("Service evaluation payloads must not exceed 64 KiB")
         return self

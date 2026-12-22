@@ -8,7 +8,18 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, String, Text, create_engine
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -111,6 +122,47 @@ class AuditRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, index=True
     )
+
+
+class ExecutionRecord(Base):
+    __tablename__ = "governed_executions"
+    __table_args__ = (
+        UniqueConstraint(
+            "principal_id",
+            "agent_id",
+            "idempotency_key_hash",
+            name="uq_execution_idempotency_scope",
+        ),
+        CheckConstraint(
+            "state IN ('PENDING', 'AUTHORIZED', 'RUNNING', 'SUCCEEDED', "
+            "'FAILED', 'UNKNOWN', 'DENIED', 'APPROVAL_REQUIRED')",
+            name="ck_governed_executions_state",
+        ),
+        Index("ix_governed_executions_state_updated", "state", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    principal_id: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    agent_id: Mapped[str] = mapped_column(
+        ForeignKey("agents.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    action_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    decision_id: Mapped[str | None] = mapped_column(
+        ForeignKey("governance_decisions.id", ondelete="RESTRICT")
+    )
+    request_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    failure_code: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 def build_engine(database_url: str):

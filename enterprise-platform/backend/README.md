@@ -45,15 +45,26 @@ pytest
 
 Protected endpoints require an `Authorization: Bearer <token>` header. Tokens
 are mapped to a subject and role by the `AGT_API_TOKENS` JSON environment
-setting. `viewer` credentials can read agent and policy records and request
-governance evaluations. `admin` credentials can create agents and policies,
-validate policy documents, decide approvals, and read activity, audit, and
-analytics data.
+setting. Each token may also declare an explicit `agent_ids` array. A missing
+array grants no workload-agent access. Both `viewer` and `admin` tokens need an
+explicit mapping before they can request a governance evaluation; the `admin`
+role does not imply permission to impersonate every agent. Unknown identity
+fields, invalid IDs, and duplicate IDs make configuration fail at startup.
+`viewer` credentials can read agent and policy records and request governance
+evaluations for mapped agents. `admin` credentials can create agents and
+policies, validate policy documents, decide approvals, and read activity,
+audit, and analytics data. Dashboard administration and workload identity are
+separate permissions.
 
 Use an identity provider to issue and rotate production credentials. The
 environment token map is a deployment integration point, not an identity
 provider or a production token-issuance service. Do not commit populated
 `.env` files.
+
+The backend does not validate OIDC/JWT tokens. A deployment must verify external
+credentials at a trusted gateway or implement a production identity provider
+integration; simply forwarding an arbitrary identity-provider token will not
+authenticate it.
 
 Browser origins are configured with the comma-separated `AGT_CORS_ORIGINS`
 setting. Wildcard origins are rejected. Only `GET` and `POST` methods and the
@@ -138,6 +149,68 @@ specified Finance, HR, and Support operations. New policy documents must use
 the installed AGT policy model, declare `default_action: deny`, and contain
 only additional `deny` rules. This keeps policy creation monotonic so a newly
 submitted policy cannot replace an existing allow or approval requirement.
+
+### Trusted identity and context
+
+The API looks up the requested enabled agent and checks that its ID is in the
+authenticated token's `agent_ids` mapping. A missing mapping is an empty
+allowlist; it never falls back to the caller's role. Unknown/disabled agents
+return `404`; an existing agent outside the principal's mapping returns `403`
+with `agent_access_denied`.
+
+The request `context` is for business data only. It accepts bounded JSON values,
+but its top-level keys must not include reserved governance fields:
+`action`, `actor`, `agent_id`, `auth`, `department`, `identity`, `principal`,
+`principal_id`, `principal_role`, `role`, `service`, `stage`, `subject`,
+`agent`, `user`, `tenant`, `tenant_id`, `organization`, `organization_id`,
+`permissions`, `groups`, or `capabilities`.
+Attempts to provide these fields return `422`. The backend constructs those
+policy facts from the authenticated principal, agent record, route, and request
+stage. Other caller-provided business context remains untrusted input and must
+not be used as proof of identity or authorization in policies.
+
+### Enforcement before a protected operation
+
+The REST evaluation endpoints return decisions; they do not execute or guard
+external tools. The backend now provides a reusable synchronous
+`GovernedActionExecutor` for a host that owns a SQLAlchemy session and an
+authenticated `Principal`:
+
+```python
+from enterprise_governance.execution import GovernedActionExecutor
+
+result = GovernedActionExecutor().execute(
+    session,
+    agent_id="finance-agent",
+    action={"type": "finance.view_balance", "attributes": {}},
+    context={"case_id": "CASE-1042"},
+    principal=principal,
+    idempotency_key=trusted_tool_call_id,
+    request_id=request_id,
+    operation=lambda: protected_tool.invoke({"case_id": "CASE-1042"}),
+)
+```
+
+The executor validates the request and decision, checks the principal-agent
+mapping, and requires a caller-supplied idempotency key. It persists a unique
+execution claim and `RUNNING` state before invoking the callback for an explicit
+`allow`. Database uniqueness prevents concurrent workers sharing the same
+principal, agent, and key from independently starting callbacks. Repeated calls
+return the persisted state; raw callback results are not stored. Callback
+exceptions and stale `RUNNING` records become `UNKNOWN` and are never
+automatically replayed. This is at-most-once callback start per key, not
+exactly-once side-effect execution. See
+[`docs/EXECUTION_LIFECYCLE.md`](docs/EXECUTION_LIFECYCLE.md) for transitions,
+recovery, transaction boundaries, and host requirements.
+
+`deny` and `approval_required` remain structured rejections; approval records
+still do not execute or replay actions.
+
+No real agent/tool execution path is currently wired to this adapter. Each
+external host must integrate it at the actual side-effect boundary and ensure
+there is no alternate unguarded path. The adapter is synchronous; asynchronous
+hosts must integrate it without bypassing the guard or blocking their event
+loop.
 
 ## API integration checklist for the frontend developer
 

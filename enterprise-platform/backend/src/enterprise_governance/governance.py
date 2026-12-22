@@ -26,6 +26,7 @@ from .database import (
 )
 from .errors import APIError, GovernanceUnavailable
 from .policy_validation import parse_agt_policy
+from .trusted_context import build_trusted_context
 
 logger = logging.getLogger(__name__)
 
@@ -83,10 +84,21 @@ class GovernanceService:
         action: dict[str, Any],
         context: dict[str, Any],
         stage: str,
+        service: str | None = None,
         principal: Principal,
         request_id: str,
     ) -> dict[str, Any]:
-        request_digest = _digest(action, context)
+        evaluation_context = build_trusted_context(
+            context,
+            action=action,
+            agent_id=agent.id,
+            department=agent.department,
+            principal_id=principal.subject,
+            principal_role=principal.role,
+            stage=stage,
+            service=service,
+        )
+        request_digest = _digest(action, evaluation_context)
         decision_id = new_id()
         try:
             engine = PolicyEngine(conflict_strategy="deny_overrides")
@@ -98,10 +110,6 @@ class GovernanceService:
             for record in policies:
                 engine.load_policy(parse_agt_policy(record.document))
 
-            evaluation_context = dict(context)
-            evaluation_context["action"] = action
-            evaluation_context["agent_id"] = agent.id
-            evaluation_context["department"] = agent.department
             agt_result = engine.evaluate(agent.id, evaluation_context, stage=stage)
         except Exception as exc:
             logger.error(

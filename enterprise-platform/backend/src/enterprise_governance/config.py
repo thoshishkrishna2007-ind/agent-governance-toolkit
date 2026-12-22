@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 class TokenIdentity:
     subject: str
     role: str
+    agent_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -44,21 +46,38 @@ class Settings:
 
         identities: dict[str, TokenIdentity] = {}
         for token, identity in token_data.items():
+            role = identity.get("role") if isinstance(identity, dict) else None
+            agent_ids = (
+                identity.get("agent_ids", []) if isinstance(identity, dict) else None
+            )
             if (
                 not isinstance(token, str)
                 or not token
                 or not isinstance(identity, dict)
                 or not isinstance(identity.get("sub"), str)
                 or not identity["sub"]
-                or identity.get("role") not in {"admin", "viewer"}
+                or not isinstance(role, str)
+                or role not in {"admin", "viewer"}
+                or set(identity) - {"sub", "role", "agent_ids"}
+                or not isinstance(agent_ids, list)
+                or any(
+                    not isinstance(agent_id, str)
+                    or not re.fullmatch(
+                        r"[A-Za-z0-9][A-Za-z0-9._:-]{0,35}", agent_id
+                    )
+                    for agent_id in agent_ids
+                )
+                or len(set(agent_ids)) != len(agent_ids)
             ):
                 raise ValueError(
                     "Each AGT_API_TOKENS entry must map a token to "
-                    "{'sub': non-empty string, 'role': 'admin' or 'viewer'}"
+                    "{'sub': non-empty string, 'role': 'admin' or 'viewer', "
+                    "'agent_ids': an optional array of valid agent IDs}"
                 )
             identities[token] = TokenIdentity(
                 subject=identity["sub"],
-                role=identity["role"],
+                role=role,
+                agent_ids=frozenset(agent_ids),
             )
 
         origins = tuple(

@@ -20,6 +20,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 class Principal:
     subject: str
     role: str
+    agent_ids: frozenset[str] = frozenset()
 
 
 def principal_dependency(settings: Settings):
@@ -36,7 +37,11 @@ def principal_dependency(settings: Settings):
         supplied = credentials.credentials
         for configured, identity in settings.api_tokens.items():
             if hmac.compare_digest(supplied, configured):
-                return Principal(subject=identity.subject, role=identity.role)
+                return Principal(
+                    subject=identity.subject,
+                    role=identity.role,
+                    agent_ids=identity.agent_ids,
+                )
 
         raise APIError(401, "invalid_credentials", "Bearer token is invalid")
 
@@ -52,3 +57,12 @@ def admin_dependency(current_principal):
         return principal
 
     return require_admin
+
+
+def authorize_agent(principal: Principal, agent_id: str) -> None:
+    if agent_id not in principal.agent_ids:
+        raise APIError(
+            403,
+            "agent_access_denied",
+            "The authenticated principal is not authorized for this agent",
+        )

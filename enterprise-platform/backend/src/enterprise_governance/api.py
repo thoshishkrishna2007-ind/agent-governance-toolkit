@@ -22,7 +22,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .auth import Principal, admin_dependency, principal_dependency
+from .auth import Principal, admin_dependency, authorize_agent, principal_dependency
 from .config import Settings
 from .database import (
     AgentRecord,
@@ -611,16 +611,19 @@ def create_app(
         principal: Principal,
         request_id: str,
         session: Session,
+        service: str | None = None,
     ):
         agent = session.get(AgentRecord, request.agent_id)
         if agent is None or not agent.enabled:
             raise APIError(404, "agent_not_found", "Enabled agent was not found")
+        authorize_agent(principal, agent.id)
         return governance.evaluate(
             session,
             agent=agent,
             action=request.action.model_dump(mode="json"),
             context=request.context,
             stage=request.stage,
+            service=service,
             principal=principal,
             request_id=request_id,
         )
@@ -682,11 +685,7 @@ def create_app(
         evaluation = GovernanceEvaluate(
             agent_id=agent.id,
             action=action,
-            context={
-                **request.context,
-                "service": profile.service_name,
-                "department": profile.department,
-            },
+            context=request.context,
         )
         return {
             "data": evaluate_request(
@@ -694,6 +693,7 @@ def create_app(
                 principal=principal,
                 request_id=http_request.state.request_id,
                 session=session,
+                service=profile.service_name,
             )
         }
 
