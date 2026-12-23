@@ -11,7 +11,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -565,14 +565,14 @@ export async function installNativePlugin({
     await cp(paths.sourcePolicyPath, paths.policyPath, { force: true });
   }
 
-  const stageRoot = await mkdtemp(join(paths.pluginsRoot, `${EXTENSION_NAME}.stage-`));
+  // Stage outside the watched plugins/ directory so live plugin scanners
+  // (e.g., Antigravity's Language Server or Windows AV) never lock or observe
+  // half-staged plugin trees inside ~/.gemini/config/plugins/.
+  const stageRoot = await mkdtemp(join(tmpdir(), `${EXTENSION_NAME}.stage-`));
   const stagedPluginPath = join(stageRoot, EXTENSION_NAME);
-  const backupPath = join(
-    paths.pluginsRoot,
-    `${EXTENSION_NAME}.backup-${Date.now()}-${process.pid}`,
-  );
+  const backupPath = join(stageRoot, `${EXTENSION_NAME}.backup-${Date.now()}-${process.pid}`);
 
-  let renamedExisting = false;
+  let movedExisting = false;
   try {
     await mkdir(stagedPluginPath, { recursive: true });
 
@@ -623,18 +623,14 @@ export async function installNativePlugin({
     });
 
     if (pluginExists) {
-      await rename(paths.pluginPath, backupPath);
-      renamedExisting = true;
+      await moveDirectoryWithFallback(paths.pluginPath, backupPath);
+      movedExisting = true;
     }
 
-    await rename(stagedPluginPath, paths.pluginPath);
-
-    if (renamedExisting) {
-      await rm(backupPath, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await moveDirectoryWithFallback(stagedPluginPath, paths.pluginPath);
   } catch (error) {
-    if (renamedExisting && !existsSync(paths.pluginPath) && existsSync(backupPath)) {
-      await rename(backupPath, paths.pluginPath).catch(() => undefined);
+    if (movedExisting && !existsSync(paths.pluginPath) && existsSync(backupPath)) {
+      await moveDirectoryWithFallback(backupPath, paths.pluginPath).catch(() => undefined);
     }
     if (existsSync(stageRoot)) {
       await rm(stageRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -1225,6 +1221,30 @@ async function getAntigravitySettingsStatus(candidates) {
     parseError: null,
     source: null,
   };
+}
+
+async function moveDirectoryWithFallback(sourcePath, destinationPath) {
+  const retryableCodes = new Set(["EPERM", "EBUSY", "EACCES"]);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await rename(sourcePath, destinationPath);
+      return;
+    } catch (error) {
+      const code = error?.code;
+      if (code === "EXDEV") {
+        break;
+      }
+      if (!retryableCodes.has(code)) {
+        throw error;
+      }
+      if (attempt < 2) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 75 * (attempt + 1)));
+      }
+    }
+  }
+
+  await cp(sourcePath, destinationPath, { recursive: true, force: true });
+  await rm(sourcePath, { recursive: true, force: true });
 }
 
 async function readInstallManifest(path) {
