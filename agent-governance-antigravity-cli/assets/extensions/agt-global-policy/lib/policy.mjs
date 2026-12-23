@@ -16,6 +16,11 @@ export const AUDIT_PATH_ENV = "AGT_ANTIGRAVITY_AUDIT_PATH";
 const USER_POLICY_RELATIVE_PATH = [".antigravity", "agt", "policy.json"];
 const USER_AUDIT_RELATIVE_PATH = [".antigravity", "agt", "audit-log.json"];
 const DEFAULT_AGENT_ID = "antigravity-cli";
+const CANONICAL_TOOL_ALIASES = new Map([
+  ["run_command", "run_shell_command"],
+  ["edit_file", "replace"],
+  ["search_web", "google_web_search"],
+]);
 const DEFAULT_MIN_PROMPT_DEFENSE_GRADE = "B";
 const SUPPORTED_POLICY_SCHEMA_VERSION = 1;
 const DEFAULT_TOOL_EFFECT = "review";
@@ -57,11 +62,24 @@ export async function loadPolicy({
 } = {}) {
   const bundledDefaultPath = normalizeFilePath(defaultPolicyPath, extensionRoot);
   const antigravityHome = resolveRuntimeAntigravityHome(homeDirectory, env);
-  const configuredPolicyPath = policyPath
-    ? resolve(String(policyPath))
-    : join(antigravityHome, "agt", "policy.json");
+  const installManifestPaths = await readInstallManifestPolicyPaths(extensionRoot);
+  const explicitPolicyPath =
+    typeof policyPath === "string" && policyPath.trim().length > 0 ? policyPath.trim() : undefined;
+  const explicitAuditPath =
+    typeof env?.[AUDIT_PATH_ENV] === "string" && env[AUDIT_PATH_ENV].trim().length > 0
+      ? env[AUDIT_PATH_ENV].trim()
+      : undefined;
+  const configuredPolicyPath = explicitPolicyPath
+    ? resolve(explicitPolicyPath)
+    : installManifestPaths.policyPath
+      ? resolve(String(installManifestPaths.policyPath))
+      : join(antigravityHome, "agt", "policy.json");
   const auditPath = resolve(
-    String(env[AUDIT_PATH_ENV] ?? join(antigravityHome, "agt", "audit-log.json")),
+    String(
+      explicitAuditPath ??
+        installManifestPaths.auditPath ??
+        join(antigravityHome, "agt", "audit-log.json"),
+    ),
   );
   const sdkInfo = await loadAgentGovernanceSdk({ extensionRoot });
 
@@ -73,7 +91,7 @@ export async function loadPolicy({
   if (existsSync(configuredPolicyPath)) {
     try {
       compiledPolicy = compilePolicy(await readJsonFile(configuredPolicyPath));
-      source = process.env[USER_POLICY_ENV] ? "env" : "user";
+      source = explicitPolicyPath ? "env" : "user";
     } catch (error) {
       configuredPolicyError = error;
     }
@@ -157,6 +175,12 @@ export function compilePolicy(raw) {
 
 export async function evaluatePreToolUse(state, input, invocation = {}) {
   if (state.configuredPolicyError && state.policy.denyOnPolicyError) {
+    await recordAudit(state, {
+      action: `tool.${String(input?.toolName ?? "policy_error")}`,
+      agentId: invocation.agentId,
+      decision: "deny",
+      sessionId: invocation.sessionId,
+    }).catch(() => undefined);
     return failClosedToolResult(state);
   }
 
@@ -169,7 +193,7 @@ export async function evaluatePreToolUse(state, input, invocation = {}) {
       rawToolArgs: input?.toolArgs,
       serializedArgs: summarizeText(safeJsonStringify(input?.toolArgs)),
       sessionId: invocation.sessionId ?? "unknown-session",
-      surface: "cli",
+      surface: invocation.surface ?? "cli",
       tool: { name: toolName },
       toolName,
     });
@@ -177,6 +201,7 @@ export async function evaluatePreToolUse(state, input, invocation = {}) {
 
     await recordAudit(state, {
       action: `tool.${toolName}`,
+      agentId: invocation.agentId,
       decision: decision.effectiveDecision,
       sessionId: invocation.sessionId,
     });
@@ -204,6 +229,7 @@ export async function evaluatePreToolUse(state, input, invocation = {}) {
     if (state.policy.denyOnPolicyError) {
       await recordAudit(state, {
         action: "tool.policy_error",
+        agentId: invocation.agentId,
         decision: "deny",
         sessionId: invocation.sessionId,
       });
@@ -222,6 +248,12 @@ export async function evaluatePreToolUse(state, input, invocation = {}) {
 
 export async function evaluatePromptSubmission(state, input, invocation = {}) {
   if (state.configuredPolicyError && state.policy.denyOnPolicyError) {
+    await recordAudit(state, {
+      action: "prompt.policy_error",
+      agentId: invocation.agentId,
+      decision: "deny",
+      sessionId: invocation.sessionId,
+    }).catch(() => undefined);
     return failClosedPromptResult(state);
   }
 
@@ -231,12 +263,13 @@ export async function evaluatePromptSubmission(state, input, invocation = {}) {
       actionType: "prompt",
       prompt,
       sessionId: invocation.sessionId ?? "unknown-session",
-      surface: "cli",
+      surface: invocation.surface ?? "cli",
     });
     const reason = summarizeBackendReasons(decision.backendResults);
 
     await recordAudit(state, {
       action: "prompt.submit",
+      agentId: invocation.agentId,
       decision: decision.effectiveDecision,
       sessionId: invocation.sessionId,
     });
@@ -261,6 +294,7 @@ export async function evaluatePromptSubmission(state, input, invocation = {}) {
     if (state.policy.denyOnPolicyError) {
       await recordAudit(state, {
         action: "prompt.policy_error",
+        agentId: invocation.agentId,
         decision: "deny",
         sessionId: invocation.sessionId,
       });
@@ -278,6 +312,12 @@ export async function evaluatePromptSubmission(state, input, invocation = {}) {
 
 export async function inspectToolResult(state, input, invocation = {}) {
   if (state.configuredPolicyError && state.policy.denyOnPolicyError) {
+    await recordAudit(state, {
+      action: "tool_output.policy_error",
+      agentId: invocation.agentId,
+      decision: "deny",
+      sessionId: invocation.sessionId,
+    }).catch(() => undefined);
     return failClosedOutputResult(state);
   }
 
@@ -293,13 +333,14 @@ export async function inspectToolResult(state, input, invocation = {}) {
       actionType: "tool_output",
       outputText: flattenText(input?.toolResult),
       sessionId: invocation.sessionId ?? "unknown-session",
-      surface: "cli",
+      surface: invocation.surface ?? "cli",
       toolName,
     });
     const reason = summarizeBackendReasons(decision.backendResults);
 
     await recordAudit(state, {
       action: `tool_output.${toolName}`,
+      agentId: invocation.agentId,
       decision: decision.effectiveDecision,
       sessionId: invocation.sessionId,
     });
@@ -324,6 +365,7 @@ export async function inspectToolResult(state, input, invocation = {}) {
     if (state.policy.denyOnPolicyError) {
       await recordAudit(state, {
         action: "tool_output.policy_error",
+        agentId: invocation.agentId,
         decision: "deny",
         sessionId: invocation.sessionId,
       });
@@ -443,7 +485,7 @@ export function extractCommandText(toolArgs) {
     return "";
   }
 
-  const directKeys = ["command", "bash", "powershell", "script", "cmd", "input"];
+  const directKeys = ["command", "CommandLine", "bash", "powershell", "script", "cmd", "input"];
   for (const key of directKeys) {
     const value = toolArgs[key];
     if (typeof value === "string" && value.trim()) {
@@ -774,10 +816,14 @@ function createContextDetector(sdk, policy) {
   });
 }
 
-async function recordAudit(state, { action, decision, sessionId }) {
+export async function recordAuditEvent(state, { action, agentId, decision, sessionId }) {
+  return recordAudit(state, { action, agentId, decision, sessionId });
+}
+
+async function recordAudit(state, { action, agentId = DEFAULT_AGENT_ID, decision, sessionId }) {
   state.auditLogger.log({
     action,
-    agentId: `${DEFAULT_AGENT_ID}:${sessionId ?? "unknown-session"}`,
+    agentId: `${agentId}:${sessionId ?? "unknown-session"}`,
     decision: toAuditDecision(decision),
   });
   await mkdir(dirname(state.auditPath), { recursive: true });
@@ -887,7 +933,20 @@ function compileRegexPattern(pattern, label) {
 }
 
 function matchesToolName(expected, actual) {
-  return expected === "*" || expected.toLowerCase() === actual.toLowerCase();
+  if (expected === "*") {
+    return true;
+  }
+  const normalizedExpected = expected.toLowerCase();
+  const normalizedActual = actual.toLowerCase();
+  if (normalizedExpected === normalizedActual) {
+    return true;
+  }
+  const canonicalActual = CANONICAL_TOOL_ALIASES.get(normalizedActual);
+  const canonicalExpected = CANONICAL_TOOL_ALIASES.get(normalizedExpected);
+  return (
+    (canonicalActual !== undefined && canonicalActual === normalizedExpected) ||
+    (canonicalExpected !== undefined && canonicalExpected === normalizedActual)
+  );
 }
 
 function normalizeBackendDecision(value) {
@@ -1122,16 +1181,25 @@ export function evaluateDirectResourceAccess(policy, context) {
 
 export function getOutputHandlingMode(policy, toolName) {
   const normalizedToolName = String(toolName ?? "").toLowerCase();
-  if (!policy.scanOutputTools.has(normalizedToolName)) {
-    return "ignore";
+  const candidates = [normalizedToolName];
+  const canonicalAlias = CANONICAL_TOOL_ALIASES.get(normalizedToolName);
+  if (canonicalAlias && canonicalAlias !== normalizedToolName) {
+    candidates.push(canonicalAlias);
   }
-  if (policy.outputPolicies.suppressTools.has(normalizedToolName)) {
+
+  for (const candidate of candidates) {
+    if (!policy.scanOutputTools.has(candidate)) {
+      continue;
+    }
+    if (policy.outputPolicies.suppressTools.has(candidate)) {
+      return "suppress";
+    }
+    if (policy.outputPolicies.advisoryTools.has(candidate)) {
+      return "advisory";
+    }
     return "suppress";
   }
-  if (policy.outputPolicies.advisoryTools.has(normalizedToolName)) {
-    return "advisory";
-  }
-  return "suppress";
+  return "ignore";
 }
 
 function collectDirectResourceCandidates({ commandText, toolArgs, toolName, cwd }) {
@@ -1331,6 +1399,26 @@ function normalizeUrlValue(value) {
 
 function containsCommandControlOperator(commandText) {
   return /(?:&&|\|\||[;`]|[\r\n]|\$\(|\$\{|\<\(|\>\(|<<<)/.test(commandText);
+}
+
+async function readInstallManifestPolicyPaths(extensionRoot) {
+  try {
+    const extensionBaseRoot =
+      basename(resolve(extensionRoot)).toLowerCase() === "lib"
+        ? resolve(extensionRoot, "..")
+        : resolve(extensionRoot);
+    const manifestPath = join(extensionBaseRoot, ".agt-install-manifest.json");
+    if (!existsSync(manifestPath)) {
+      return {};
+    }
+    const manifest = await readJsonFile(manifestPath);
+    return {
+      auditPath: typeof manifest?.auditPath === "string" && manifest.auditPath.trim() ? manifest.auditPath : undefined,
+      policyPath: typeof manifest?.policyPath === "string" && manifest.policyPath.trim() ? manifest.policyPath : undefined,
+    };
+  } catch {
+    return {};
+  }
 }
 
 function resolveRuntimeAntigravityHome(homeDirectory, env) {

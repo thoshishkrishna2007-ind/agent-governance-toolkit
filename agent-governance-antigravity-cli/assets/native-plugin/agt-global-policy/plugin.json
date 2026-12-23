@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agt-global-policy",
+  "displayName": "Agent Governance Toolkit",
+  "version": "5.0.0",
+  "description": "Enforces Agent Governance Toolkit developer protection policies across native Antigravity lifecycle hooks and MCP tools.",
+  "author": {
+    "name": "Microsoft Corporation",
+    "url": "https://github.com/microsoft/agent-governance-toolkit"
+  },
+  "homepage": "https://github.com/microsoft/agent-governance-toolkit/tree/main/agent-governance-antigravity-cli",
+  "repository": "https://github.com/microsoft/agent-governance-toolkit",
+  "license": "MIT",
+  "keywords": [
+    "governance",
+    "security",
+    "policy",
+    "hooks",
+    "agt"
+  ]
+}
